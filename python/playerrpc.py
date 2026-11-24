@@ -268,6 +268,12 @@ elif rpc == 'lookup':
     if skey in pinned_map:
       session['pinned'] = True
   player['sessions'] = sessions
+  ppr = player.get('pos_ping_rating')
+  if isinstance(ppr, dict):
+    ppr.pop('synergy', None)
+    if isinstance(ppr.get('ping_stats'), dict):
+      ppr['ping_stats'].pop('recent', None)
+      ppr['ping_stats'].pop('by_server', None)
   if is_admin:
     pending = list(db.profileLinkProposals.find({'status': 'pending', 'playerids': oid}).limit(20))
     player['pending_proposals'] = _hydrate_proposals(pending)
@@ -299,10 +305,13 @@ elif rpc == 'sessiongames':
     if session.get('playerid') is not None:
       ratings = {
         rating['_id']['match']: rating
-        for rating in ratingdb.find({
-          '_id.player': session.get('playerid'),
-          '_id.match': {'$in': match_ids}
-        })
+        for rating in ratingdb.find(
+          {
+            '_id.player': session.get('playerid'),
+            '_id.match': {'$in': match_ids}
+          },
+          {'pos_ping_rating.roles': 0, 'pos_ping_rating.ping_stats': 0, 'pos_ping_rating.synergy': 0}
+        )
       }
     mm_map = {
       m['_id']: m
@@ -338,7 +347,12 @@ elif rpc == 'sessiongames':
 elif rpc == 'jratings':
   playerid = args['id'][0]
   ratingdb = db.playerGameRatings
-  ratings = [rating for rating in ratingdb.find({'_id.player': ObjectId(playerid)})]
+  ratings = [
+    rating for rating in ratingdb.find(
+      {'_id.player': ObjectId(playerid)},
+      {'pos_ping_rating.roles': 0, 'pos_ping_rating.ping_stats': 0, 'pos_ping_rating.synergy': 0}
+    )
+  ]
   r_mids = list({r['_id']['match'] for r in ratings if r.get('_id') and r['_id'].get('match')})
   if r_mids:
     mm_map = {
@@ -381,9 +395,57 @@ elif rpc == 'topplayers' or rpc == 'searchplayers' or rpc == 'newplayers':
   sessiongamedb = db.sessionGames
   limit = int(args.get('limit', ['25'])[0])
   offset = int(args.get('offset', ['0'])[0])
-  transform = lambda player: player
+  sort_by = args.get('sort', ['matches'])[0]
+  pool = args.get('pool', ['active'])[0]
+  min_matches = int(args.get('min_matches', ['46'])[0])
+
+  def _clean_player(pl):
+    ppr = pl.get('pos_ping_rating')
+    if isinstance(ppr, dict):
+      ppr.pop('synergy', None)
+      if isinstance(ppr.get('ping_stats'), dict):
+        ppr['ping_stats'].pop('recent', None)
+        ppr['ping_stats'].pop('by_server', None)
+    return pl
+
+  def _apply_sort_and_filter(base_query, apply_pool_gates=True):
+    q = dict(base_query)
+    if apply_pool_gates and sort_by in ('classic', 'pos_ping', 'offense', 'chase', 'base', 'mid'):
+      if pool == 'active':
+        q['num_matches'] = {'$gte': 150}
+        q['pos_ping_rating.num_games'] = {'$gte': 150}
+        if playerdb.find_one({'pos_ping_rating.post_reset_games': {'$exists': True}}, {'_id': 1}) is not None:
+          q['pos_ping_rating.post_reset_games'] = {'$gte': 25}
+      elif pool == 'alltime':
+        q['num_matches'] = {'$gte': 150}
+        q['pos_ping_rating.num_games'] = {'$gte': 150}
+      elif min_matches > 0:
+        q['num_matches'] = {'$gte': min_matches}
+
+    if sort_by == 'classic':
+      if apply_pool_gates:
+        q['rating.friendly'] = {'$exists': True}
+      return playerdb.find(q).sort([('rating.friendly', pymongo.DESCENDING), ('num_matches', pymongo.DESCENDING)])
+    if sort_by == 'pos_ping':
+      if apply_pool_gates:
+        q['pos_ping_rating.friendly'] = {'$exists': True}
+      return playerdb.find(q).sort([('pos_ping_rating.friendly', pymongo.DESCENDING), ('num_matches', pymongo.DESCENDING)])
+    if sort_by in ('offense', 'chase', 'base', 'mid'):
+      if apply_pool_gates:
+        if sort_by == 'mid':
+          min_rg = 15 if pool in ('active', 'alltime') else 10
+        else:
+          min_rg = 50 if pool in ('active', 'alltime') else 25
+        q['pos_ping_rating.roles.%s.games' % sort_by] = {'$gte': min_rg}
+      return playerdb.find(q).sort([
+        ('pos_ping_rating.roles.%s.friendly' % sort_by, pymongo.DESCENDING),
+        ('num_matches', pymongo.DESCENDING),
+      ])
+    return playerdb.find(q).sort('num_matches', pymongo.DESCENDING)
+
+  transform = _clean_player
   if rpc == 'topplayers':
-    cursor = playerdb.find().sort('num_matches', pymongo.DESCENDING)
+    cursor = _apply_sort_and_filter({}, apply_pool_gates=True)
   elif rpc == 'newplayers':
     cursor = playerdb.find({'num_matches': {'$gt': 0}}).sort('_id', pymongo.DESCENDING)
     def updateFirstSeen(player):
@@ -392,7 +454,7 @@ elif rpc == 'topplayers' or rpc == 'searchplayers' or rpc == 'newplayers':
       for sess in firstSession:
         player['first_game'] = sess['first_game']
         player['first_game_from_session'] = True
-      return player
+      return _clean_player(player)
     transform = lambda player: updateFirstSeen(player)
   elif rpc == 'searchplayers':
     q_raw = args.get('name', [''])[0]
@@ -418,7 +480,7 @@ elif rpc == 'topplayers' or rpc == 'searchplayers' or rpc == 'newplayers':
           matched_pids.add(ObjectId(q_clean))
         except Exception:
           pass
-    cursor = playerdb.find({'_id': {'$in': [p for p in matched_pids if p is not None]}}).sort('num_matches', pymongo.DESCENDING)
+    cursor = _apply_sort_and_filter({'_id': {'$in': [p for p in matched_pids if p is not None]}}, apply_pool_gates=False)
   total = cursor.count()
   players = [transform(player) for player in cursor.skip(offset).limit(limit)]
   print wrap_result({'result': players, 'offset': offset, 'limit': limit, 'total': total})
@@ -824,7 +886,13 @@ elif rpc == 'searchplayer':
 
 elif rpc == 'ratings':
   playerid = args['id'][0]
+  use_pp = args.get('elo') == ['pos_ping']
   ratingdb = db.playerGameRatings
   ratings = [rating for rating in ratingdb.find({'_id.player': ObjectId(playerid)}).sort([('time', 1)])]
   for rating in ratings:
-    print '%s,%s,%s' % (rating['time'], rating['rating']['start']['friendly'], rating['rating']['updated']['friendly'])
+    if use_pp:
+      ppr = rating.get('pos_ping_rating')
+      if ppr and 'start' in ppr and 'updated' in ppr:
+        print '%s,%s,%s' % (rating['time'], ppr['start']['friendly'], ppr['updated']['friendly'])
+    else:
+      print '%s,%s,%s' % (rating['time'], rating['rating']['start']['friendly'], rating['rating']['updated']['friendly'])

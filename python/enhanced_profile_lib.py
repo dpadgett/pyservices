@@ -1831,6 +1831,20 @@ def _run_sync_unlocked(mode='dryrun'):
     final_plan = build_identity_plan(db)
     sync_proposals_to_db(db, final_plan['proposals'])
 
+    try:
+      import backfill_match_positions
+      import ctf_position_lib
+      existing_enh = set(d['_id'] for d in db.enhancedPugPositions.find({}, {'_id': 1}))
+      backfill_match_positions.sync_enhanced_pug_positions(db, dry_run=False)
+      new_enh = [
+        d['_id'] for d in db.enhancedPugPositions.find({}, {'_id': 1})
+        if d['_id'] not in existing_enh
+      ]
+      if new_enh:
+        ctf_position_lib.update_positions_for_match_ids(db, new_enh[:200])
+    except Exception:
+      print traceback.format_exc()
+
     for aud in db.profileLinkAudit.find({'timestamp': {'$gte': audit_start}}):
       et = aud.get('earliest_match_time')
       if et is not None and (earliest_affected is None or et < earliest_affected):

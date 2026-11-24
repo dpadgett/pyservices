@@ -439,11 +439,14 @@ if len(name_updates) > 0:
 if len(match_updates) > 0:
   bulk = db.minmatches.initialize_unordered_bulk_op()
   touched_session_matches = []
+  touched_ma_matches = []
   for hash, match in match_updates.iteritems():
     if match == None:
       bulk.find({'_id': hash}).remove_one()
     else:
       bulk.find({'_id': hash}).upsert().replace_one(match)
+      if match.get('ma'):
+        touched_ma_matches.append(hash)
       if match.get('t') is None or match['t'].year >= 2016:
         touched_session_matches.append(hash)
   try:
@@ -451,6 +454,12 @@ if len(match_updates) > 0:
   except BulkWriteError as bwe:
     match_result = bwe.details
   print 'executed match writes:', match_result
+  if len(touched_ma_matches) > 0:
+    try:
+      import ctf_position_lib
+      ctf_position_lib.update_positions_for_match_ids(db, touched_ma_matches)
+    except Exception:
+      print traceback.format_exc()
   if len(touched_session_matches) > 0:
     db.profileLinkConfig.update_one(
       {'_id': 'pending_session_matches'},

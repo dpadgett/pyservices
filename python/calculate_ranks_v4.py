@@ -29,7 +29,9 @@ from os.path import isfile, isdir, join, exists, basename
 
 import trueskill
 
+import ctf_position_lib
 import merge_metadata
+import pos_ping_elo_lib
 import shrinker
 import traceback
 
@@ -69,9 +71,10 @@ def run(script, args):
   #print 'Elapsed:', time.time() - start
 
 ratings = {}
+pos_ping_states = {}
 
 def updaterank(match):
-  global ratings
+  global ratings, pos_ping_states
   # first see if we even know the players in this match
   db = MongoClient("mongodb").demos
   playergamedb = db.playerGames
@@ -159,6 +162,7 @@ def updaterank(match):
   losers = []
   teamrating = {'RED': {}, 'BLUE': {}}
   teamtime = {'RED': {}, 'BLUE': {}}
+  pid_cid_durations = {}
   for sessiongame in sessiongames:
     if json.dumps(sessiongame['_id']['session']) not in playermap:
       print 'Unknown player %s in match %s' % (sessiongame['_id']['session'], match['_id'])
@@ -195,6 +199,13 @@ def updaterank(match):
     playerteam = teams.pop()
     playtime = sum([team['end'] - team['start'] for game in sessiongame['games'] for team in game['teams'] if team['team'] == playerteam])
     playerid = playermap[json.dumps(sessiongame['_id']['session'])]
+    cid_durs = []
+    for game in sessiongame['games']:
+      cid = game.get('clientid')
+      gdur = sum([team['end'] - team['start'] for team in game['teams'] if team['team'] == playerteam])
+      if cid is not None and gdur > 0:
+        cid_durs.append((int(cid), float(gdur)))
+    pid_cid_durations[playerid] = cid_durs
     if playerid not in ratings:
       # first check database
       playerratings = ratingdb.find({'_id.player': playerid, 'time': {'$lt': match['time_created']}}).sort('time', pymongo.DESCENDING).limit(1)
@@ -203,6 +214,15 @@ def updaterank(match):
         break
       if rating != None:
         ratings[playerid] = {'rating': trueskill.Rating(mu=rating['rating']['updated']['raw']['mu'], sigma=rating['rating']['updated']['raw']['sigma']), 'games': rating['num_games']}
+        restored_pp = pos_ping_elo_lib.state_from_saved_doc(rating.get('pos_ping_rating'), rating['num_games'])
+        if restored_pp is not None:
+          pos_ping_states[playerid] = restored_pp
+        else:
+          pos_ping_states[playerid] = pos_ping_elo_lib.new_player_state(
+            rating['rating']['updated']['raw']['mu'],
+            rating['rating']['updated']['raw']['sigma'],
+            rating['num_games']
+          )
       else:
         # check old ratings
         playergames = playergamedb.find({'_id.player': playerid, 'time': {'$lt': match['time_created']}, 'rating.updated.raw.sigma': {'$exists': True}}).sort('time', pymongo.DESCENDING).limit(1)
@@ -212,11 +232,21 @@ def updaterank(match):
         if playergame != None:
           numgames = playergamedb.find({'_id.player': playerid, 'time': {'$lt': match['time_created']}, 'rating.updated.raw.sigma': {'$exists': True}}).count()
           ratings[playerid] = {'rating': trueskill.Rating(mu=playergame['rating']['updated']['raw']['mu'], sigma=playergame['rating']['updated']['raw']['sigma']), 'games': numgames}
+          pos_ping_states[playerid] = pos_ping_elo_lib.new_player_state(
+            playergame['rating']['updated']['raw']['mu'],
+            playergame['rating']['updated']['raw']['sigma'],
+            numgames
+          )
         else:
           if match['time_created'] > datetime(2021, 4, 10):
             ratings[playerid] = {'rating': trueskill.Rating(mu=15.0), 'games': 0}
+            pos_ping_states[playerid] = pos_ping_elo_lib.new_player_state(15.0, 25.0 / 3.0, 0)
           else:
             ratings[playerid] = {'rating': trueskill.Rating(), 'games': 0}
+            pos_ping_states[playerid] = pos_ping_elo_lib.new_player_state(25.0, 25.0 / 3.0, 0)
+    elif playerid not in pos_ping_states:
+      r_cur = ratings[playerid]['rating']
+      pos_ping_states[playerid] = pos_ping_elo_lib.new_player_state(r_cur.mu, r_cur.sigma, ratings[playerid]['games'])
 
     #update['rating'] = ratings[playerid]['rating']
     rating = ratings[playerid]['rating']
@@ -264,6 +294,24 @@ def updaterank(match):
   print('{:.1%} chance to draw'.format(quality))
   updates = trueskill.rate(teamratings, ranks=[result['RED'], result['BLUE']], weights=teamtimes)
   print updates
+  pp_records = {}
+  try:
+    pdoc = db.matchPositions.find_one({'_id': match['_id']}, {'players': 1})
+    pos_map = (pdoc.get('players') if pdoc else None) or ctf_position_lib.resolve_match_positions(match)
+    pp_team_playtimes = {
+      'RED': {pid: tt * 1.0 / maptime for pid, tt in teamtime['RED'].iteritems()},
+      'BLUE': {pid: tt * 1.0 / maptime for pid, tt in teamtime['BLUE'].iteritems()},
+    }
+    pp_records, _ = pos_ping_elo_lib.rate_match_pos_ping(
+      pos_ping_states,
+      pp_team_playtimes,
+      pid_cid_durations,
+      match,
+      pos_map,
+    )
+  except Exception:
+    print traceback.format_exc()
+
   for teamupdate in updates:
     for playerid, update in teamupdate.iteritems():
       #playergames = playergamedb.find({'_id.player': playerid, '_id.match': match['_id']})
@@ -273,13 +321,17 @@ def updaterank(match):
       start = ratings[playerid]['rating']
       def ratingObj(rating):
         return {'raw': {'mu': rating.mu, 'sigma': rating.sigma}, 'friendly': trueskill.expose(rating)}
-      ratingbulk.find({'_id': {'player': playerid, 'match': sessiongame['match']}}).upsert().update_one({
-        '$set': {
-          'rating': {'start': ratingObj(start), 'updated': ratingObj(update)},
-          'num_games': ratings[playerid]['games'] + 1,
-          'time': match['time_created']
-        }})
-      pbulk.find({'_id': playerid}).update_one({'$set': {'rating': ratingObj(update)}})
+      r_set = {
+        'rating': {'start': ratingObj(start), 'updated': ratingObj(update)},
+        'num_games': ratings[playerid]['games'] + 1,
+        'time': match['time_created']
+      }
+      p_set = {'rating': ratingObj(update)}
+      if playerid in pp_records:
+        r_set['pos_ping_rating'] = pp_records[playerid]
+        p_set['pos_ping_rating'] = pos_ping_elo_lib.compute_summary_from_state(pos_ping_states[playerid])
+      ratingbulk.find({'_id': {'player': playerid, 'match': sessiongame['match']}}).upsert().update_one({'$set': r_set})
+      pbulk.find({'_id': playerid}).update_one({'$set': p_set})
       ratings[playerid]['rating'] = update
       ratings[playerid]['games'] += 1
   ratingbulk.find({'_id.player': {'$not': {'$in': playergamemap.keys()}}, '_id.match': match['_id']}).remove()
@@ -360,7 +412,7 @@ def get_rank_status():
 def recalculate_since(start_datetime, extra_playerids=None):
   import fcntl
   from bson.objectid import ObjectId
-  global ratings
+  global ratings, pos_ping_states
   lf = _open_shared_file(RANK_LOCK_PATH)
   fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
   started_ts = int(time.time())
@@ -368,6 +420,7 @@ def recalculate_since(start_datetime, extra_playerids=None):
   try:
     trueskill.TrueSkill(backend='mpmath').make_as_global()
     ratings = {}
+    pos_ping_states = {}
     db = MongoClient("mongodb").demos
     matchdb = db.minmatches
     ratingdb = db.playerGameRatings
@@ -409,9 +462,14 @@ def recalculate_since(start_datetime, extra_playerids=None):
       for prev in ratingdb.find({'_id.player': pid, 'time': {'$lt': start_datetime}}).sort('time', pymongo.DESCENDING).limit(1):
         break
       if prev is not None and 'rating' in prev and 'updated' in prev['rating']:
-        sessionplayerdb.update_one({'_id': pid}, {'$set': {'rating': prev['rating']['updated']}})
+        upd_fields = {'rating': prev['rating']['updated']}
+        if 'pos_ping_rating' in prev:
+          st_prev = pos_ping_elo_lib.state_from_saved_doc(prev['pos_ping_rating'], prev.get('num_games', 0))
+          if st_prev is not None:
+            upd_fields['pos_ping_rating'] = pos_ping_elo_lib.compute_summary_from_state(st_prev)
+        sessionplayerdb.update_one({'_id': pid}, {'$set': upd_fields})
       else:
-        sessionplayerdb.update_one({'_id': pid}, {'$unset': {'rating': 1}})
+        sessionplayerdb.update_one({'_id': pid}, {'$unset': {'rating': 1, 'pos_ping_rating': 1}})
 
     total_matches = matchdb.find({'ma': True, 't': {'$gte': start_datetime}}).count()
     _write_rank_status({

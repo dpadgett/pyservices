@@ -349,6 +349,62 @@ def extract_server(server):
         pug_entries = list(by_match.values())
         info["pugs_count"] = len(pug_entries)
 
+    # Per-player PUG position records (includes unlinked sessions & mid-match position swaps)
+    pug_pos_entries = []
+    if "pugs" in tables and "playerpugteampos" in tables:
+        pos_rows = conn.execute(
+            "SELECT p.match_id, pp.session_id, s.account_id, pp.team, pp.pos, "
+            "SUM(COALESCE(pp.duration, 0)), MAX(pp.name) "
+            "FROM pugs p "
+            "JOIN playerpugteampos pp ON pp.match_id = p.match_id "
+            "LEFT JOIN sessions s ON s.session_id = pp.session_id "
+            "WHERE pp.pos IN (1, 2, 3) "
+            "GROUP BY p.match_id, pp.session_id, pp.team, pp.pos"
+        ).fetchall()
+        pos_by_match_sess = {}
+        for (mid, sid, aid, team, pos_val, dur, raw_pname) in pos_rows:
+            mhash = "%016x" % (int(mid) & 0xFFFFFFFFFFFFFFFF)
+            tstr = "RED" if int(team) == 1 else ("BLUE" if int(team) == 2 else "OTHER")
+            if tstr not in ("RED", "BLUE"):
+                continue
+            key = (mhash, int(sid), tstr)
+            rec = pos_by_match_sess.setdefault(key, {
+                "match_hash": mhash,
+                "session_id": int(sid),
+                "account_name": accounts[int(aid)]["name"] if (aid is not None and int(aid) in accounts) else None,
+                "team": tstr,
+                "name": decode_jka_str(raw_pname),
+                "pos_durations": {},
+            })
+            p_int = int(pos_val)
+            rec["pos_durations"][p_int] = rec["pos_durations"].get(p_int, 0) + int(dur or 0)
+            if raw_pname and not rec["name"]:
+                rec["name"] = decode_jka_str(raw_pname)
+
+        pos_by_match = {}
+        for rec in pos_by_match_sess.values():
+            pd = rec["pos_durations"]
+            if not pd:
+                continue
+            primary_pos = max(pd.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            all_mask = 0
+            for pv, dv in pd.items():
+                if dv >= 60000 or pv == primary_pos:
+                    all_mask |= (1 << pv)
+            total_dur = sum(pd.values())
+            pos_by_match.setdefault(rec["match_hash"], []).append({
+                "account_name": rec["account_name"],
+                "team": rec["team"],
+                "name": rec["name"],
+                "pos": primary_pos,
+                "all_pos_mask": all_mask,
+                "duration": total_dur,
+            })
+        pug_pos_entries = [
+            {"match_hash": mh, "players": plist}
+            for mh, plist in pos_by_match.items()
+        ]
+
     # Exact (match_id, client_id, time) records from fastcaps & topaims
     direct_client_matches = []
     if "fastcaps" in tables:
@@ -419,12 +475,88 @@ def extract_server(server):
         "sessions": sessions,
         "cleartext_ips": cleartext_ips,
         "pugs": pug_entries,
+        "pug_positions": pug_pos_entries,
         "direct_client_matches": direct_client_matches,
     }
     return info, payload
 
 
+def extract_pug_positions_only(server):
+    sync_dir = os.path.join(BASE_DEMOS_DIR, server, ".enhanced_sync")
+    db_path, _, _ = promote_if_valid(sync_dir)
+    if not db_path:
+        return []
+    conn = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
+    conn.text_factory = bytes
+    tables = {decode_jka_str(r[0]).lower() for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "pugs" not in tables or "playerpugteampos" not in tables:
+        conn.close()
+        return []
+    accounts = {}
+    if "accounts" in tables:
+        for aid, raw_name in conn.execute("SELECT account_id, name FROM accounts"):
+            aname = decode_jka_str(raw_name).strip().lower()
+            if aname:
+                accounts[int(aid)] = aname
+    pos_rows = conn.execute(
+        "SELECT p.match_id, pp.session_id, s.account_id, pp.team, pp.pos, "
+        "SUM(COALESCE(pp.duration, 0)), MAX(pp.name) "
+        "FROM pugs p "
+        "JOIN playerpugteampos pp ON pp.match_id = p.match_id "
+        "LEFT JOIN sessions s ON s.session_id = pp.session_id "
+        "WHERE pp.pos IN (1, 2, 3) "
+        "GROUP BY p.match_id, pp.session_id, pp.team, pp.pos"
+    ).fetchall()
+    conn.close()
+    pos_by_match_sess = {}
+    for (mid, sid, aid, team, pos_val, dur, raw_pname) in pos_rows:
+        mhash = "%016x" % (int(mid) & 0xFFFFFFFFFFFFFFFF)
+        tstr = "RED" if int(team) == 1 else ("BLUE" if int(team) == 2 else "OTHER")
+        if tstr not in ("RED", "BLUE"):
+            continue
+        key = (mhash, int(sid), tstr)
+        rec = pos_by_match_sess.setdefault(key, {
+            "match_hash": mhash,
+            "account_name": accounts.get(int(aid)) if aid is not None else None,
+            "team": tstr,
+            "name": decode_jka_str(raw_pname),
+            "pos_durations": {},
+        })
+        p_int = int(pos_val)
+        rec["pos_durations"][p_int] = rec["pos_durations"].get(p_int, 0) + int(dur or 0)
+        if raw_pname and not rec["name"]:
+            rec["name"] = decode_jka_str(raw_pname)
+    pos_by_match = {}
+    for rec in pos_by_match_sess.values():
+        pd = rec["pos_durations"]
+        if not pd:
+            continue
+        primary_pos = max(pd.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        all_mask = 0
+        for pv, dv in pd.items():
+            if dv >= 60000 or pv == primary_pos:
+                all_mask |= (1 << pv)
+        pos_by_match.setdefault(rec["match_hash"], []).append({
+            "account_name": rec["account_name"],
+            "team": rec["team"],
+            "name": rec["name"],
+            "pos": primary_pos,
+            "all_pos_mask": all_mask,
+            "duration": sum(pd.values()),
+        })
+    return [{"match_hash": mh, "players": plist} for mh, plist in pos_by_match.items()]
+
+
 def main():
+    if "--pug-positions-only" in sys.argv:
+        merged = {}
+        for srv in SERVER_DIRS:
+            for item in extract_pug_positions_only(srv):
+                mh = item["match_hash"]
+                if mh not in merged or len(item["players"]) > len(merged[mh]["players"]):
+                    merged[mh] = item
+        json.dump({"pug_positions": list(merged.values())}, sys.stdout)
+        return
     only_status = ("--status-only" in sys.argv)
     sync_statuses = []
     servers_data = []

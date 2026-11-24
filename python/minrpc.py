@@ -14,6 +14,7 @@ from bson.objectid import ObjectId
 import json
 import bson.json_util
 
+import ctf_position_lib
 import player_lib
 import session_alias_lib
 import shrinker
@@ -107,6 +108,19 @@ def wrap_result(result):
 def _skey(sid):
   return bson.json_util.dumps(sid, sort_keys=True)
 
+def _compact_pos_ping(ppr):
+  if not isinstance(ppr, dict):
+    return None
+  out = {}
+  for k in (
+    'start', 'updated', 'effective_start', 'effective_updated',
+    'pos', 'ping', 'ping_handicap_elo', 'role_offset_elo',
+    'pred_red_prob', 'mov_mult',
+  ):
+    if k in ppr:
+      out[k] = ppr[k]
+  return out if out else None
+
 def read_matches(cursor):
   raw_matches = [shrinker.inflate_match(m) for m in cursor]
   if not raw_matches:
@@ -142,6 +156,14 @@ def read_matches(cursor):
     mid = r['_id']['match']
     if mid in ratings_by_mid:
       ratings_by_mid[mid][str(r['_id']['player'])] = r
+
+  pos_by_mid = {}
+  dm_ctf_by_mid = {}
+  for pdoc in db.matchPositions.find({'_id': {'$in': mids}}, {'players': 1, 'dm_ctf': 1}):
+    if pdoc.get('players'):
+      pos_by_mid[pdoc['_id']] = pdoc['players']
+    if pdoc.get('dm_ctf'):
+      dm_ctf_by_mid[pdoc['_id']] = pdoc['dm_ctf']
 
   canonical_by_pid = {}
   if all_pids:
@@ -209,6 +231,9 @@ def read_matches(cursor):
           info = {'player': pid_str}
           if pid_str in ratings:
             info['rating'] = ratings[pid_str]['rating']
+            pp_comp = _compact_pos_ping(ratings[pid_str].get('pos_ping_rating'))
+            if pp_comp is not None:
+              info['pos_ping_rating'] = pp_comp
           cmeta = canonical_by_pid.get(pid_str)
           if cmeta:
             info['player_name'] = cmeta['name']
@@ -218,6 +243,17 @@ def read_matches(cursor):
           best_by_cid[cid] = (cand_rank, info)
 
     match['client_players'] = {str(cid): pair[1] for cid, pair in best_by_cid.iteritems()}
+    if match['_id'] in pos_by_mid:
+      match['positions'] = pos_by_mid[match['_id']]
+    if match['_id'] in dm_ctf_by_mid:
+      match['dm_ctf'] = dm_ctf_by_mid[match['_id']]
+    elif not match.get('is_match') and len(match.get('demos') or []) <= 12:
+      try:
+        dm_ctf_fb = ctf_position_lib.extract_dm_meta_caps_rets(match)
+        if dm_ctf_fb is not None:
+          match['dm_ctf'] = dm_ctf_fb
+      except Exception:
+        pass
 
     for demo in match['demos']:
       rel_id = demo['id'][len('/cygdrive/U/demos/'):]
@@ -228,6 +264,9 @@ def read_matches(cursor):
             demo['player'] = str(sdoc['playerid'])
             if demo['player'] in ratings:
               demo['rating'] = ratings[demo['player']]['rating']
+              pp_comp = _compact_pos_ping(ratings[demo['player']].get('pos_ping_rating'))
+              if pp_comp is not None:
+                demo['pos_ping_rating'] = pp_comp
             cmeta = canonical_by_pid.get(demo['player'])
             if cmeta:
               demo['player_name'] = cmeta['name']
@@ -251,6 +290,8 @@ def read_matches(cursor):
         demo['player'] = fb['player']
         if 'rating' in fb:
           demo['rating'] = fb['rating']
+        if 'pos_ping_rating' in fb:
+          demo['pos_ping_rating'] = fb['pos_ping_rating']
         if 'player_name' in fb:
           demo['player_name'] = fb['player_name']
           demo['player_verified'] = fb.get('player_verified', False)
