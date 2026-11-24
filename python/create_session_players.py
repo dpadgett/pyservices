@@ -80,7 +80,7 @@ if __name__ == '__main__':
   cfg_doc = db.profileLinkConfig.find_one({'_id': 'config'}) or {}
   pinned_sessions = cfg_doc.get('pinned_sessions', {})
   shared_nmids = set([d.get('value') for d in db.profileSharedIdentifiers.find({'type': 'newmod_id'}) if d.get('value')])
-  shared_guids = set([int(d.get('value')) for d in db.profileSharedIdentifiers.find({'type': 'guid'}) if d.get('value') is not None])
+  shared_guids = set([0, 1150862, -1629947493, -633756690, -1235705914, -1968296860, -1959760923]) | set([int(d.get('value')) for d in db.profileSharedIdentifiers.find({'type': 'guid'}) if d.get('value') is not None])
 
   num_sessions = 0
   chunksize = 50
@@ -115,7 +115,7 @@ if __name__ == '__main__':
         print 'No Match by newmod id'
       else:
         print 'MATCH by newmod id!'
-    if playerid == None and 'guid' in sessionid and sessionid['guid'] > 1000 and sessionid['guid'] not in shared_guids:
+    if playerid == None and 'guid' in sessionid and (sessionid['guid'] < -1000 or sessionid['guid'] > 1000) and sessionid['guid'] not in shared_guids:
       playerid = search('guid')
       if playerid == None:
         print 'No Match by guid'
@@ -162,7 +162,7 @@ if __name__ == '__main__':
     #  playerid = sessionplayerdb.save({'_id': playerid})
     sessbulk.find({'_id': sessionid}).update_one({'$set': {'playerid': playerid}})
     bulk.find({'_id': playerid}).upsert().update_one({'$inc': {'num_sessions': 1, 'num_games': session['num_games'], 'num_matches': session['num_matches'], 'time': session['time']}, '$set': {'last_name': session['last_name']}})
-    if sessionid.get('guid', 0) > 1000 and sessionid['guid'] not in shared_guids:
+    if (sessionid.get('guid', 0) < -1000 or sessionid.get('guid', 0) > 1000) and sessionid['guid'] not in shared_guids:
       playerids_by_key['guid=%d' % (sessionid['guid'])] = playerid
     if 'newmod_id' in sessionid and sessionid['newmod_id'] not in shared_nmids:
       playerids_by_key['newmod_id=%s' % (sessionid['newmod_id'])] = playerid

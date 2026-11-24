@@ -284,6 +284,40 @@ def _merge_players_unlocked(
   if pin_sessions and moved_session_ids:
     prev_pinned = _pin_sessions_in_config(db, moved_session_ids, keep_id, source)
 
+  absorb_strs = set([str(aid) for aid in absorb_ids])
+  keep_str = str(keep_id)
+  cfg_doc = _ensure_config_doc(db)
+  pinned_map = cfg_doc.get('pinned_sessions', {})
+  changed_cfg = False
+  for sk, pval in pinned_map.items():
+    if isinstance(pval, dict) and pval.get('playerid') in absorb_strs:
+      if sk not in prev_pinned:
+        prev_pinned[sk] = dict(pval)
+      new_pval = dict(pval)
+      new_pval['playerid'] = keep_str
+      pinned_map[sk] = new_pval
+      changed_cfg = True
+  dnm_list = cfg_doc.get('do_not_merge_pairs', [])
+  new_dnm = []
+  changed_dnm = False
+  for pair in dnm_list:
+    if isinstance(pair, list) and len(pair) == 2:
+      p0 = keep_str if str(pair[0]) in absorb_strs else str(pair[0])
+      p1 = keep_str if str(pair[1]) in absorb_strs else str(pair[1])
+      if (p0, p1) != (str(pair[0]), str(pair[1])):
+        changed_dnm = True
+      if p0 != p1 and [p0, p1] not in new_dnm and [p1, p0] not in new_dnm:
+        new_dnm.append([p0, p1])
+    else:
+      new_dnm.append(pair)
+  if changed_cfg or changed_dnm:
+    upd_cfg = {}
+    if changed_cfg:
+      upd_cfg['pinned_sessions'] = pinned_map
+    if changed_dnm:
+      upd_cfg['do_not_merge_pairs'] = new_dnm
+    db.profileLinkConfig.update_one({'_id': 'config'}, {'$set': upd_cfg})
+
   for aid in absorb_ids:
     sessiondb.update_many({'playerid': aid}, {'$set': {'playerid': keep_id}})
     ratings = list(ratingdb.find({'_id.player': aid}))
@@ -456,11 +490,11 @@ def _split_players_unlocked(
     # Also record any shared guid/newmod_id between split sessions and remaining sessions on old_playerids
     if old_playerids:
       rem_sessions = list(sessiondb.find({'playerid': {'$in': old_playerids}}, {'_id': 1}))
-      rem_guids = {rs['_id'].get('guid') for rs in rem_sessions if rs['_id'].get('guid', 0) > 1000}
+      rem_guids = {rs['_id'].get('guid') for rs in rem_sessions if (rs['_id'].get('guid', 0) < -1000 or rs['_id'].get('guid', 0) > 1000)}
       rem_nmids = {rs['_id'].get('newmod_id') for rs in rem_sessions if rs['_id'].get('newmod_id')}
       for msid in moved_session_ids:
         g = msid.get('guid', 0)
-        if g > 1000 and g in rem_guids:
+        if (g < -1000 or g > 1000) and g in rem_guids:
           sh_id = 'guid:%d' % g
           if db.profileSharedIdentifiers.find_one({'_id': sh_id, 'manual_split': True}) is None:
             added_shared_ids.append(sh_id)
