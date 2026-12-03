@@ -8,6 +8,10 @@ import os
 import re
 import struct
 
+import bookmark_filter_lib
+
+TIMELINE_CACHE_VERSION = 5
+
 try:
     text_type = unicode
 except NameError:
@@ -261,19 +265,19 @@ def is_pure_spectator(teams_dict, client_id, start_raw=None, end_raw=None):
             if ov > 0:
                 played_ms += ov
         else:
-            s = entry.get('team_start_time', entry.get('s'), 0)
-            e = entry.get('team_end_time', entry.get('e'), 0)
-            if int(e) > int(s):
+            s = entry.get('team_start_time', entry.get('s', 0))
+            e = entry.get('team_end_time', entry.get('e', 0))
+            if s is not None and e is not None and int(e) > int(s):
                 played_ms += int(e) - int(s)
     return played_ms < 1000
 
 
 def query_session_highlights(match_hash, rel_demo_path=None, target_client_id=None, mongo_host='mongodb'):
     """
-    Look up Nice Shots (ns.shots) and sessionGames bookmarks in MongoDB.
+    Look up Nice Shots (ns.shots) and bookmarks from sessionGames + mindemos in MongoDB.
     Fails open (returns [], []) if MongoDB is unreachable or unindexed.
     """
-    if not match_hash:
+    if not match_hash and not rel_demo_path:
         return ([], [])
     try:
         from pymongo import MongoClient
@@ -284,7 +288,7 @@ def query_session_highlights(match_hash, rel_demo_path=None, target_client_id=No
             socketTimeoutMS=600,
         )
         db = client.demos
-        docs = list(db.sessionGames.find({'_id.match': match_hash}))
+        docs = list(db.sessionGames.find({'_id.match': match_hash})) if match_hash else []
     except Exception:
         return ([], [])
 
@@ -294,13 +298,27 @@ def query_session_highlights(match_hash, rel_demo_path=None, target_client_id=No
     if rel_norm and rel_norm.startswith(DEMOS_PREFIX):
         rel_norm = rel_norm[len(DEMOS_PREFIX):]
 
+    sibling_cids = None
     for sg in docs:
         for g in sg.get('games', []):
             demos = g.get('demos') or []
             if rel_norm is not None:
-                if rel_norm not in demos:
-                    continue
-                d_idx = demos.index(rel_norm)
+                if rel_norm in demos:
+                    d_idx = demos.index(rel_norm)
+                else:
+                    # Fallback when playing a newly preferred/unsmoothed sibling copy of the same POV
+                    if sibling_cids is None:
+                        sibling_cids = set()
+                        try:
+                            mdoc = db.minmatches.find_one({'_id': match_hash}, {'d': 1})
+                            for d_entry in (mdoc or {}).get('d') or []:
+                                if d_entry.get('id') == rel_norm and d_entry.get('c') is not None:
+                                    sibling_cids.add(d_entry['c'])
+                        except Exception:
+                            pass
+                    if not demos or g.get('clientid') not in sibling_cids:
+                        continue
+                    d_idx = 0
                 for shot in (g.get('ns') or {}).get('shots') or []:
                     if shot.get('d', 0) == d_idx and 'time' in shot:
                         ns_shots.append({
@@ -308,13 +326,16 @@ def query_session_highlights(match_hash, rel_demo_path=None, target_client_id=No
                             'score': float(shot.get('score', 1.0)),
                             'demo': rel_norm,
                         })
-                for bm in g.get('bookmarks') or []:
+                for bm in bookmark_filter_lib.filter_bookmarks(g.get('bookmarks') or []):
                     if bm.get('d', 0) == d_idx and 'time' in bm:
-                        bookmarks.append({
+                        entry = {
                             'time': int(bm['time']),
-                            'mark': bm.get('mark') or 'ns',
+                            'mark': bm.get('mark') or '',
                             'demo': rel_norm,
-                        })
+                        }
+                        if bm.get('src'):
+                            entry['src'] = bm['src']
+                        bookmarks.append(entry)
             else:
                 for shot in (g.get('ns') or {}).get('shots') or []:
                     if 'time' in shot:
@@ -325,15 +346,40 @@ def query_session_highlights(match_hash, rel_demo_path=None, target_client_id=No
                             'score': float(shot.get('score', 1.0)),
                             'demo': d_rel,
                         })
-                for bm in g.get('bookmarks') or []:
+                for bm in bookmark_filter_lib.filter_bookmarks(g.get('bookmarks') or []):
                     if 'time' in bm:
                         d_i = bm.get('d', 0)
                         d_rel = demos[d_i] if isinstance(d_i, int) and 0 <= d_i < len(demos) else None
-                        bookmarks.append({
+                        entry = {
                             'time': int(bm['time']),
-                            'mark': bm.get('mark') or 'ns',
+                            'mark': bm.get('mark') or '',
                             'demo': d_rel,
-                        })
+                        }
+                        if bm.get('src'):
+                            entry['src'] = bm['src']
+                        bookmarks.append(entry)
+
+    # Also read bookmarks stored directly on db.mindemos (covers unrated pub/trick demos
+    # and newly imported unsmoothed originals not listed in sessionGames.games[].demos)
+    if rel_norm is not None:
+        try:
+            md = db.mindemos.find_one({'_id': rel_norm}, {'m.m.h': 1, 'm.m.bm': 1})
+            md_maps = ((md or {}).get('m') or {}).get('m') or []
+            for mp in md_maps:
+                if match_hash and mp.get('h') and mp.get('h') != match_hash and len(md_maps) > 1:
+                    continue
+                for bm in bookmark_filter_lib.filter_bookmarks(mp.get('bm') or [], mark_key='m'):
+                    if 't' in bm:
+                        entry = {
+                            'time': int(bm['t']),
+                            'mark': bm.get('m') or '',
+                            'demo': rel_norm,
+                        }
+                        if bm.get('src'):
+                            entry['src'] = bm['src']
+                        bookmarks.append(entry)
+        except Exception:
+            pass
     return (ns_shots, bookmarks)
 
 
@@ -733,16 +779,31 @@ def build_timeline_from_map_data(
                     'weapon': weapon,
                 })
 
-    # 3. Bookmarks (from .dm_meta + sessionGames, deduplicated within 500ms)
+    # Resolve local raw-vs-map clock offset for clips where server time jumped mid-match
+    local_level_start_raw = int(level_start_raw)
+    raw_offsets = []
+    for src_list in (frags, ctfevents):
+        for item in src_list:
+            t_map = item.get('time')
+            t_raw = item.get('time_raw')
+            if t_map is not None and t_raw is not None:
+                tr_i = int(t_raw)
+                if int(start_raw) - 60000 <= tr_i <= int(end_raw) + 60000:
+                    raw_offsets.append(tr_i - int(t_map))
+    if raw_offsets:
+        raw_offsets.sort()
+        local_level_start_raw = int(raw_offsets[len(raw_offsets) // 2])
+
+    # 3. Bookmarks (from .dm_meta + sessionGames, filtered & deduplicated within 500ms)
     bm_times = []
     all_bms = []
-    for bm in map_bookmarks:
-        tr = event_raw_time(bm, level_start_raw)
+    for bm in bookmark_filter_lib.filter_bookmarks(map_bookmarks):
+        tr = event_raw_time(bm, local_level_start_raw)
         if tr is not None:
-            all_bms.append((tr, bm.get('mark', bm.get('m')) or 'mark'))
-    for bm in (extra_bookmarks or []):
-        tr = int(level_start_raw) + int(bm['time'])
-        all_bms.append((tr, bm.get('mark') or 'ns'))
+            all_bms.append((tr, bm.get('mark', bm.get('m')) or 'bm'))
+    for bm in bookmark_filter_lib.filter_bookmarks(extra_bookmarks or []):
+        tr = int(local_level_start_raw) + int(bm['time'])
+        all_bms.append((tr, bm.get('mark') or 'bm'))
 
     for tr, mark_label in sorted(all_bms, key=lambda x: x[0]):
         t_off = tr - int(start_raw)
@@ -759,13 +820,14 @@ def build_timeline_from_map_data(
             'actorId': pov_client_id,
             'actor': pov_name or '',
             'actorClean': strip_q3_colors(pov_name or ''),
-            'detail': str(mark_label),
+            'detail': mark_label if isinstance(mark_label, text_type) else str(mark_label),
         })
 
     # 4. ML Nice Shots (from sessionGames)
     ns_times = []
+    ns_entries = []
     for shot in sorted(ns_shots or [], key=lambda s: s.get('time', 0)):
-        tr = int(level_start_raw) + int(shot['time'])
+        tr = int(local_level_start_raw) + int(shot['time'])
         t_off = tr - int(start_raw)
         if t_off < 0 or t_off > duration_ms:
             continue
@@ -773,6 +835,7 @@ def build_timeline_from_map_data(
             continue
         ns_times.append(t_off)
         raw_score = float(shot.get('score', 1.0))
+        ns_entries.append((int(t_off), raw_score))
         rating_10 = int(round(((raw_score - 1.0) * 10.0) + 1.0))
         events.append({
             't': int(t_off),
@@ -786,25 +849,33 @@ def build_timeline_from_map_data(
             'score': round(raw_score, 3),
         })
 
-    # 5. Focal marker for trimdemo.php if not already matched by NS/Bookmark
+    # 5. Focal marker & Hero event classification for trimdemo.php
+    hero_event = None
     if trim_focus and trim_focus.get('focus_time') is not None:
-        focus_raw = int(level_start_raw) + int(trim_focus['focus_time'])
+        focus_time_i = int(trim_focus['focus_time'])
+        focus_raw = int(local_level_start_raw) + focus_time_i
         focus_off = focus_raw - int(start_raw)
+        if focus_off < 0 or focus_off > duration_ms:
+            before_val = trim_focus.get('before')
+            if before_val is not None:
+                fallback_off = max(0, focus_time_i - max(0, focus_time_i - int(before_val)))
+                if 0 <= fallback_off <= duration_ms:
+                    focus_off = fallback_off
         if 0 <= focus_off <= duration_ms:
+            prefix = str(trim_focus.get('prefix') or '').strip()
+            is_numeric_ns = False
+            rating_str = None
+            try:
+                sc = float(prefix)
+                is_numeric_ns = True
+                rating_str = '%d/10' % int(round(((sc - 1.0) * 10.0) + 1.0))
+            except Exception:
+                pass
             has_near_highlight = any(
                 e['type'] in ('nice_shot', 'bookmark') and abs(e['t'] - focus_off) <= 750
                 for e in events
             )
             if not has_near_highlight:
-                prefix = str(trim_focus.get('prefix') or '').strip()
-                is_numeric_ns = False
-                rating_str = None
-                try:
-                    sc = float(prefix)
-                    is_numeric_ns = True
-                    rating_str = '%d/10' % int(round(((sc - 1.0) * 10.0) + 1.0))
-                except Exception:
-                    pass
                 events.append({
                     't': int(focus_off),
                     'type': 'nice_shot' if is_numeric_ns else 'bookmark',
@@ -815,6 +886,234 @@ def build_timeline_from_map_data(
                     'actorClean': strip_q3_colors(pov_name or ''),
                     'detail': rating_str if is_numeric_ns else (prefix or 'Clip Highlight'),
                 })
+
+            # Classify the exact gameplay event around focus_off for Hero camera choreography.
+            # Note: manual bookmarks are often pressed 1-12+ seconds AFTER the play happened
+            # (trimdemo uses before=13000 for manual bookmarks), and JKA logs pit/knockback kills
+            # with attacker != target and mod_name == 'MOD_SUICIDE'.
+            direct_skill_mods = set([
+                'MOD_ROCKET',
+                'MOD_DISRUPTOR_SNIPER',
+                'MOD_CONC',
+                'MOD_REPEATER_ALT',
+                'MOD_BRYAR_PISTOL_ALT',
+                'MOD_THERMAL',
+                'MOD_BOWCASTER',
+            ])
+
+            def _resolve_pov_at(tr_val):
+                p = active_pov_fn(tr_val)
+                if p is not None:
+                    return int(p)
+                if effective_mode != 'spectator' and pov_client_id is not None:
+                    return int(pov_client_id)
+                return None
+
+            def _ml_score_near(t_val):
+                best_sc = 0.0
+                for nt, nsc in ns_entries:
+                    if abs(nt - t_val) <= 800 and nsc > best_sc:
+                        best_sc = nsc
+                return best_sc
+
+            pov_frags = []
+            pov_deaths = []
+            spec_frags = []
+            for fr in frags:
+                tr = event_raw_time(fr, local_level_start_raw)
+                if tr is None:
+                    continue
+                t_off = tr - int(start_raw)
+                if t_off < 0 or t_off > duration_ms:
+                    continue
+                att = fr.get('attacker')
+                tgt = fr.get('target')
+                if att is None or tgt is None:
+                    continue
+                att = int(att)
+                tgt = int(tgt)
+                if tgt == att:
+                    continue
+                att_team = fr.get('attacker_team') or resolve_player_team_at(teams_dict, att, time_raw=tr) or ''
+                tgt_team = fr.get('target_team') or resolve_player_team_at(teams_dict, tgt, time_raw=tr) or ''
+                if att_team in ('RED', 'BLUE') and att_team == tgt_team:
+                    continue
+                mod_name = fr.get('mod_name') or ''
+                weapon_label = 'Pit / Knockback' if mod_name == 'MOD_SUICIDE' else format_weapon(mod_name)
+                pov_at_t = _resolve_pov_at(tr)
+
+                if pov_at_t is not None and att == pov_at_t:
+                    if any(
+                        prev['victimClientNum'] == tgt and prev['modName'] == mod_name and abs(prev['t'] - t_off) <= 450
+                        for prev in pov_frags
+                    ):
+                        continue
+                    pov_frags.append({
+                        'kind': 'frag',
+                        't': int(t_off),
+                        'victimClientNum': tgt,
+                        'attackerClientNum': att,
+                        'weapon': weapon_label,
+                        'modName': mod_name,
+                        'missileLifetimeMs': int(fr.get('missile_lifetime') or 0),
+                        'distance': int(fr.get('attacker_target_distance') or 0),
+                        'hadFlag': bool(fr.get('target_had_flag') == 1),
+                        '_mlScore': _ml_score_near(t_off),
+                    })
+                elif pov_at_t is not None and tgt == pov_at_t:
+                    if any(prev['attackerClientNum'] == att and abs(prev['t'] - t_off) <= 450 for prev in pov_deaths):
+                        continue
+                    pov_deaths.append({
+                        'kind': 'death',
+                        't': int(t_off),
+                        'victimClientNum': -1,
+                        'attackerClientNum': att,
+                        'weapon': weapon_label,
+                        'modName': mod_name,
+                    })
+                elif effective_mode == 'spectator':
+                    if any(
+                        prev['victimClientNum'] == tgt and prev['attackerClientNum'] == att and abs(prev['t'] - t_off) <= 450
+                        for prev in spec_frags
+                    ):
+                        continue
+                    spec_frags.append({
+                        'kind': 'frag',
+                        't': int(t_off),
+                        'victimClientNum': tgt,
+                        'attackerClientNum': att,
+                        'weapon': weapon_label,
+                        'modName': mod_name,
+                        'missileLifetimeMs': int(fr.get('missile_lifetime') or 0),
+                        'distance': int(fr.get('attacker_target_distance') or 0),
+                        'hadFlag': bool(fr.get('target_had_flag') == 1),
+                        '_mlScore': _ml_score_near(t_off),
+                    })
+
+            pov_ctf = []
+            ctf_kind_map = {
+                'PLAYER_CAPTURED_FLAG': 'cap',
+                'PLAYER_GOT_FLAG': 'flag_grab',
+                'PLAYER_RETURNED_FLAG': 'flag_return',
+            }
+            for ev in ctfevents:
+                etype = ev.get('eventtype')
+                if etype not in ctf_kind_map:
+                    continue
+                actor = ev.get('attacker')
+                if actor is None:
+                    continue
+                actor = int(actor)
+                tr = event_raw_time(ev, local_level_start_raw)
+                if tr is None:
+                    continue
+                pov_at_t = _resolve_pov_at(tr)
+                if pov_at_t is None or actor != pov_at_t:
+                    continue
+                t_off = tr - int(start_raw)
+                if t_off < 0 or t_off > duration_ms:
+                    continue
+                ckind = ctf_kind_map[etype]
+                if any(prev['kind'] == ckind and abs(prev['t'] - t_off) <= 450 for prev in pov_ctf):
+                    continue
+                pov_ctf.append({
+                    'kind': ckind,
+                    't': int(t_off),
+                    'victimClientNum': -1,
+                    'attackerClientNum': actor,
+                })
+
+            def _age_ms(t_val):
+                delta = t_val - focus_off
+                if delta <= 0:
+                    return -delta
+                return int(delta * 1.4)
+
+            def _pick_nearest(items, min_delta, max_delta):
+                best = None
+                best_age = None
+                for it in items:
+                    delta = it['t'] - focus_off
+                    if delta < min_delta or delta > max_delta:
+                        continue
+                    age = _age_ms(it['t'])
+                    if best is None or age < best_age:
+                        best = it
+                        best_age = age
+                return best
+
+            def _pick_best_frag(items, min_delta, max_delta, spectator_mode=False):
+                best = None
+                best_score = None
+                for it in items:
+                    delta = it['t'] - focus_off
+                    if delta < min_delta or delta > max_delta:
+                        continue
+                    score = float(_age_ms(it['t']))
+                    if it.get('_mlScore', 0.0) >= 1.2:
+                        score -= 3500.0
+                    if it.get('modName') in direct_skill_mods:
+                        score -= 700.0
+                    if it.get('hadFlag'):
+                        score -= 3000.0 if spectator_mode else 700.0
+                    if int(it.get('distance') or 0) >= 800:
+                        score -= 400.0
+                    if it.get('modName') == 'MOD_SUICIDE':
+                        score += 500.0
+                    if best is None or score < best_score:
+                        best = it
+                        best_score = score
+                return best
+
+            if is_numeric_ns:
+                near_frag = _pick_best_frag(pov_frags, -1500, 1500)
+                near_ctf = _pick_nearest(pov_ctf, -1500, 1500)
+                if near_frag is not None:
+                    hero_event = near_frag
+                elif near_ctf is not None:
+                    hero_event = near_ctf
+            else:
+                before_hint = int(trim_focus.get('before') or 13000)
+                lookback_ms = max(12800, before_hint)
+                lookahead_ms = 1600
+                best_frag = _pick_best_frag(pov_frags, -lookback_ms, lookahead_ms)
+                best_cap = _pick_nearest([c for c in pov_ctf if c['kind'] == 'cap'], -lookback_ms, lookahead_ms)
+                best_minor_ctf = _pick_nearest(
+                    [c for c in pov_ctf if c['kind'] != 'cap'],
+                    -4500,
+                    lookahead_ms,
+                )
+                best_death = _pick_nearest(pov_deaths, -5500, lookahead_ms)
+
+                if best_cap is not None and (best_frag is None or _age_ms(best_cap['t']) <= _age_ms(best_frag['t']) + 250):
+                    hero_event = best_cap
+                elif best_frag is not None:
+                    # POV frags always take precedence over incidental flag_return / flag_grab
+                    hero_event = best_frag
+                elif effective_mode == 'spectator':
+                    spec_fc = [f for f in spec_frags if f.get('hadFlag')]
+                    best_spec = _pick_best_frag(spec_fc, -lookback_ms, 0, spectator_mode=True)
+                    if best_spec is None:
+                        best_spec = _pick_best_frag(spec_frags, -lookback_ms, 0, spectator_mode=True)
+                    if best_spec is None:
+                        best_spec = _pick_best_frag(spec_frags, -lookback_ms, lookahead_ms, spectator_mode=True)
+                    if best_spec is not None:
+                        hero_event = best_spec
+                elif best_death is not None and (best_minor_ctf is None or _age_ms(best_death['t']) <= _age_ms(best_minor_ctf['t'])):
+                    hero_event = best_death
+                elif best_minor_ctf is not None:
+                    hero_event = best_minor_ctf
+
+            if hero_event is not None:
+                # Strip internal scoring field before serializing
+                hero_event = dict((k, v) for k, v in hero_event.items() if not k.startswith('_'))
+            else:
+                hero_event = {
+                    'kind': 'generic',
+                    't': int(focus_off),
+                    'victimClientNum': -1,
+                    'attackerClientNum': int(pov_client_id) if pov_client_id is not None else -1,
+                }
 
     events.sort(key=lambda e: (e['t'], e['type']))
     for idx, ev in enumerate(events):
@@ -852,15 +1151,23 @@ def build_timeline_from_map_data(
     }
     if cuts_out:
         out['cuts'] = cuts_out
+    if hero_event is not None:
+        out['heroEvent'] = hero_event
     return out
 
 
-def merge_match_demos_map_data(match_doc, match_id):
+def merge_match_demos_map_data(match_doc, match_id, db=None):
     """
     Synthesize a unified map_obj from all available .dm_meta files in a match
     (used for mergedemo.php reconstructed POVs and matchdemo highlights).
     """
     demos = match_doc.get('d') or []
+    if db is not None and len(demos) > 1:
+        try:
+            import demo_pref_lib
+            demos = demo_pref_lib.select_best_demos_for_match(db, match_doc, dedup=True)
+        except Exception:
+            pass
     loaded = []
     for d in demos:
         rel_id = d.get('id')
@@ -1034,7 +1341,7 @@ def build_merged_pov_timeline(match_id, client_id, start_raw, end_raw):
     if not match_doc:
         return None
 
-    loaded, synth_map = merge_match_demos_map_data(match_doc, match_id)
+    loaded, synth_map = merge_match_demos_map_data(match_doc, match_id, db=db)
     if not synth_map:
         return None
 
@@ -1147,7 +1454,7 @@ def build_matchdemo_timeline(match_id, start_raw, end_raw):
     if not match_doc:
         return None
 
-    loaded, synth_map = merge_match_demos_map_data(match_doc, match_id)
+    loaded, synth_map = merge_match_demos_map_data(match_doc, match_id, db=db)
     if not synth_map:
         return None
 
@@ -1252,7 +1559,7 @@ def enrich_mme_meta_bytes(raw_meta_bytes, cache_key, context=None, cache_dir=DEF
     if cache_dir and cache_key and os.path.isdir(cache_dir):
         tl_cache_path = os.path.join(cache_dir, cache_key + '.timeline.json')
         cached_tl = load_json_file(tl_cache_path)
-        if isinstance(cached_tl, dict) and 'timeline' in cached_tl:
+        if isinstance(cached_tl, dict) and cached_tl.get('v') == TIMELINE_CACHE_VERSION and 'timeline' in cached_tl:
             meta_obj['timeline'] = cached_tl['timeline']
             out_str = json.dumps(meta_obj, separators=(',', ':'))
             return out_str.encode('utf-8') if isinstance(out_str, text_type) else out_str
@@ -1299,7 +1606,7 @@ def enrich_mme_meta_bytes(raw_meta_bytes, cache_key, context=None, cache_dir=DEF
     if tl_cache_path:
         try:
             tmp_path = '%s.tmp.%d' % (tl_cache_path, os.getpid())
-            payload = json.dumps({'timeline': timeline}, separators=(',', ':'))
+            payload = json.dumps({'v': TIMELINE_CACHE_VERSION, 'timeline': timeline}, separators=(',', ':'))
             if isinstance(payload, text_type):
                 payload = payload.encode('utf-8')
             with open(tmp_path, 'wb') as f:
